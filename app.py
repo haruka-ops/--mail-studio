@@ -3,10 +3,17 @@ import os,sys,subprocess,sqlite3,ssl,smtplib,html,re,time
 from email.message import EmailMessage
 from email.utils import make_msgid,formatdate
 import streamlit as st,pandas as pd
-from history import scan,langs
+from history import scan,langs,detect
+cloud=not (os.environ.get("MAIL_STUDIO_LOCAL")=="1")
 from contextlib import contextmanager
 @contextmanager
 def db():
+    if cloud:
+        if "_db" not in st.session_state:
+            st.session_state["_db"]=sqlite3.connect(":memory:",check_same_thread=False)
+        with st.session_state["_db"] as conn:
+            yield conn
+        return
     folder=Path.home()/'.mail-studio'
     folder.mkdir(mode=0o700,exist_ok=True)
     conn=sqlite3.connect(folder/'local.sqlite3',timeout=10)
@@ -15,6 +22,14 @@ def db():
     finally:conn.close()
 st.set_page_config(page_title='Mail Studio',layout='wide')
 st.title('Mail Studio · 多语言邮件工作台')
+if cloud:
+    st.info("云端会话 · 草稿、联系人和防重记录仅在当前会话中保留。刷新或断线可能丢失，请勿重复发送。")
+    st.caption("可先使用虚构示例测试语言识别，不用登录邮箱。")
+    examples=["Hi Alex, we would like to discuss our new project.","Hola, queremos hablar con su equipo de ingeniería.","Olá, gostaria de conversar com sua equipe sobre novos projetos."]
+    with st.expander("试用语言识别",expanded=True):
+        sample=st.selectbox("选择示例",examples)
+        snippet=st.text_area("输入非敏感文本",sample,height=80)
+        st.write("识别结果",detect(snippet))
 import hashlib,json,io
 from PIL import Image
 with db() as c:
@@ -72,10 +87,10 @@ with right:
             draft[l]=[st.text_input('主题',t,key=key+l+'t').strip(),st.text_area('正文',b,height=155,key=key+l+'b',disabled=not usebody).strip(),st.text_area('落款',f,key=key+l+'f').strip()]
 payload=json.dumps([draft,mode,usebody,usename])
 dirty=payload!=content or photo!=saved
-if st.button('保存图片与文案到本机',type='primary'):
+if st.button('保存到当前会话' if cloud else '保存图片与文案到本机',type='primary'):
     with db() as c:c.execute('update mail_drafts set content=?,photo=? where title=?',(payload,photo,campaign))
     dirty=False
-    st.success('已保存，可在下次打开时继续使用。')
+    st.success('已保存到当前会话。' if cloud else '已保存，可在下次打开时继续使用。')
 if dirty:st.info('修改尚未保存。可先预览，保存后再批量发送。')
 templates={l:(t,b if usebody else '',sig) for l,(t,b,sig) in draft.items()}
 valid={l for l,(t,b,sig) in templates.items() if t and (b or card) and (mode=='无图片' or card)}
@@ -119,6 +134,10 @@ with a:
     st.text(templates[preview][2])
     if preview not in valid:st.warning('请填写主题，并提供正文或图片。')
 with b:
+    if cloud:
+        st.warning("仅在信任此服务且获得邮箱使用许可时连接。授权码、收件人和邮件内容会经过云服务器。请选择本地版处理敏感数据。")
+        if not st.checkbox("我了解云端处理方式，需要连接自己的邮箱"):
+            st.stop()
     user=st.text_input('发件邮箱','').strip().lower()
     secret=st.text_input('网易客户端授权码（仅本次会话）',type='password')
     smtp=st.selectbox('请按网易后台核对 SMTP · SSL 465',['smtphz.qiye.163.com','smtp.qiye.163.com'])
@@ -126,7 +145,7 @@ with b:
     folder=st.text_input('已发送文件夹','Sent')
     ready=bool(secret and re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',user))
     binding=(host,user,folder,campaign,tuple(v[0] for v in templates.values()))
-    st.caption('只读近90天已发送邮件，每封取前48KB在本机判断，不保存正文、不调用外部AI。')
+    st.caption('只读近90天已发送邮件，每封取前48KB用于判断语言，不保存正文、不调用外部AI。')
     if st.button('同步并识别语言 · 排除重复主题',disabled=not ready):
         try:
             st.session_state.pop('snapshot',None)
@@ -179,7 +198,7 @@ for p,t in records:
     name,source=identify(p)
     rows.append({'发送':False,'邮箱':p,'语言':lookup.get(p,'待确认'),'称呼（可空）':name,'来源':source,'邮件显示名':labels.get(p,''),'最近发信':time.strftime('%Y-%m-%d',time.localtime(t))})
 st.subheader(f'历史外部联系人 · {len(rows)} 个候选地址')
-st.caption('仅列出已发送邮件的外部直接收件人。请排除非客户、退订、退信及已祝福的人。空称呼使用对应语言的通用问候。每封仅一个收件人。发送结果保存在本地，网易已发送目录可能不留副本。')
+st.caption('仅列出已发送邮件的外部直接收件人。请排除非客户、退订、退信及已祝福的人。空称呼使用对应语言的通用问候。每封仅一个收件人。网易已发送目录可能不留副本。')
 if done:st.write(done)
 if not rows:st.stop()
 bulk=st.checkbox('勾选已识别语言的候选人（请复核，可能含非客户）')
@@ -210,4 +229,4 @@ if st.button(f'发送 {len(chosen)} 封',disabled=not (not dirty and ready and o
                 st.success(p+' 已提交')
                 time.sleep(1)
         st.rerun()
-    except Exception:st.error('发送暂停。刷新查本地结果，待核对地址不会自动重发。')
+    except Exception:st.error('发送暂停。请核对发送结果，待核对地址不会自动重发。')
